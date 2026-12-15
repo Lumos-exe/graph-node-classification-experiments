@@ -18,12 +18,22 @@
 
 ## 环境与数据
 
-主环境使用 Linux、Python 3.11 和支持 BF16 的 NVIDIA GPU。依赖版本见 [requirements.txt](requirements.txt)。Search-o1 的推理环境单独安装。
+由于服务器配置不同，实验采用了以下两套软件环境，均使用 Linux、Python 3.11 和支持 BF16 的 NVIDIA GPU。
+
+| 服务器 | PyTorch | Transformers | NumPy | Triton | 依赖清单 |
+|---|---|---|---|---|---|
+| 四卡服务器 | 2.11.0 | 5.9.0 | 2.3.5 | 3.6.0 | [requirements.txt](requirements.txt) |
+| 双卡服务器 | 2.6.0+cu124 | 5.23.0 | 2.2.6 | 3.2.0 | [requirements-cu124.txt](requirements-cu124.txt) |
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
+
+# 四卡服务器环境
 python3 -m pip install -r requirements.txt
+
+# 双卡服务器环境改用以下命令
+# python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cu124 -r requirements-cu124.txt
 ```
 
 按[数据准备说明](data/README.md)放置原始数据和模型文件。在仓库根目录运行以下命令，生成固定划分、节点文本、图结构和向量索引。
@@ -82,18 +92,15 @@ Search-R1 和 TRN-R1-Zero 分别从基础权重训练，每批 32 个问题，�
 
 ### Search-o1
 
-在新终端中进入仓库目录，使用[独立环境](Search-o1/requirements.txt)运行推理。程序依次处理两个分片，核对节点覆盖范围后合并预测。
+程序依次处理两个分片，核对节点覆盖范围后合并预测。
 
 ```bash
-python3.11 -m venv .venv-o1
-source .venv-o1/bin/activate
-python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cu124 -r Search-o1/requirements.txt
 GPU=0 ./run.sh search-o1
 ```
 
 ### HippoRAG2 与 RouteRAG
 
-在主环境中任选一条命令即可独立运行对应方法。每条命令从节点语料抽取实体和关系，并在本方法的输出目录内建立索引。RouteRAG 还会生成策略训练样本并训练检索策略。
+任选一条命令即可独立运行对应方法。每条命令从节点语料抽取实体和关系，并在本方法的输出目录内建立索引。RouteRAG 还会生成策略训练样本并训练检索策略。
 
 ```bash
 GPU=0 ./run.sh hipporag2
