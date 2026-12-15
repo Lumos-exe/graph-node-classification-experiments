@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export PYTHONPATH="$PWD/shared:$PWD/trn${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONDONTWRITEBYTECODE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 VLLM_USE_FLASHINFER_SAMPLER=0
+export TRITON_CACHE_DIR="$PWD/.cache/triton" TORCHINDUCTOR_CACHE_DIR="$PWD/.cache/inductor" XDG_CACHE_HOME="$PWD/.cache/xdg"
+unset PYTHONOPTIMIZE
+task=${1:-help}
+gpu=${GPU:-0}
+rollout=${ROLLOUT_GPU:-1}
+export CUDA_VISIBLE_DEVICES="$gpu"
+names=(amazon-computers amazon-photo ogbn-products ogbn-arxiv pubmed)
+if [[ $task == check ]]; then exec python3 prepare/check.py; fi
+if [[ $task == help ]]; then
+    echo 'Usage: ./run.sh {check|prepare|trn-data|trn-train|trn-eval|search-r1-train|search-r1-eval|graph-cot|search-o1|openie|hipporag2|routerag|graph-counselor}'
+    exit 0
+fi
+mkdir -p runs .cache
+if [[ $task == prepare ]]; then
+    python3 prepare/splits.py
+    python3 prepare/check.py --files
+    python3 prepare/datasets_from_raw.py
+    python3 prepare/method_inputs.py
+    python3 prepare/index.py
+    exec python3 graph_methods/prepare.py
+fi
+python3 prepare/check.py --files
+case "$task" in
+  graph-cot)
+    for ((i=0;i<5000;i+=250)); do
+        python3 graph_cot/evaluate.py --offset "$i" --limit 250 --out runs/graph_cot
+    done
+    python3 graph_cot/score.py runs/graph_cot ;;
+  search-o1)
+    export OPENBLAS_NUM_THREADS=3 MKL_NUM_THREADS=3 OMP_NUM_THREADS=3
+    mkdir -p runs/search_o1
+    for shard in 0 1; do python3 search_o1/runner.py "$shard"; done
+    python3 search_o1/merge.py ;;
+  trn-data)
+    python3 -m trn_r1_zero.prompts.build_training_dataset --mode train --datasets "${names[@]}" \
+        --tag-root datasets/trn/tags --neighbors 3 --augmentations 1 --seed 1024 --system simple \
+        --score-encoder "$PWD/models/all-MiniLM-L6-v2" --save-dir datasets/trn/prompts_aug1
+    python3 prepare/check.py --files --prompts
+    python3 -m trn_r1_zero.prompts.data_preprocessing --dataset_name datasets/trn/prompts_aug1/multi_train_nei3_prompts \
+        --splits train --out_dir datasets/trn/verl_aug1 ;;
+  trn-train|search-r1-train)
+    [[ "$gpu" != "$rollout" ]] || { echo 'Choose distinct GPU and ROLLOUT_GPU' >&2; exit 2; }
+    [[ "$task" == trn-train ]] && method=trn || method=search_r1
+    [[ ! -e runs/$method/config.json ]] || { echo 'Existing training run. Use a clean run directory.' >&2; exit 2; }
+    args=(--out "$PWD/runs/$method" --gpu-train "$gpu" --gpu-rollout "$rollout" --seed 43 --max-new 2048 --port "${PORT:-18438}")
+    if [[ "$method" == trn ]]; then
+        python3 prepare/check.py --files --prompts
+        python3 -u trn/train.py "${args[@]}"
+    else
+        python3 -u search_r1/train.py "${args[@]}" --max-prompt 2048 --max-context 16384 --batch-prompts 32 \
+            --mini-prompts 8 --n 5 --max-turns 2 --topk 3 --save-every 20
+    fi ;;
+  trn-eval)
+    if [[ ! -e runs/trn/eval_final_inputs/manifest.json ]]; then python3 trn/prepare_eval.py; fi
+    python3 -u trn/evaluate.py ;;
+  search-r1-eval)
+    python3 -u search_r1/evaluate.py --adapter runs/search_r1/ckpt/final --out runs/search_r1/eval_final \
+        --gpu "$gpu" --port "${PORT:-18439}" --max-new 2048 ;;
+  graph-counselor|openie|hipporag2|routerag)
+    python3 -u graph_methods/run.py "$task" ;;
+  *) echo 'Unknown task. See ./run.sh help' >&2; exit 2 ;;
+esac
