@@ -1,4 +1,6 @@
-/data/
+/data/*
+!/data/*.py
+!/data/README.md
 /datasets/
 /vectors/
 /models/

@@ -1,101 +1,122 @@
-# 图节点分类实验
+# 基于大语言模型的文本属性图节点分类
 
-七种方法在相同的五套图数据上使用 Qwen3.5-4B。每种方法保留一条主流程，统一从仓库根目录执行 `./run.sh`。训练、检索和评分代码来自实际运行目录，运行入口改成了本地相对路径和显式选卡。原始文件摘要见 [来源清单](docs/source-sha256.txt)。
+本项目在五个文本属性图上比较七种图推理与检索增强方法。给定目标节点的文本和候选类别，模型可以按各自的方法查询图结构、检索相关文档或利用训练节点学习推理策略，最终预测一个类别。所有方法使用 Qwen3.5-4B 和相同的训练、测试节点划分。
 
-| 方法 | 入口 | 验证范围 |
+## 方法
+
+每个目录包含一种方法的实现。下表列出面向节点分类任务的主要设置及结果位置，路径均相对于 `runs/`。
+
+| 方法 | 主要设置 | 评测结果 |
 |---|---|---|
-| [Graph-CoT](graph_cot/evaluate.py) | `graph-cot` | 完整评测，按分块预测汇总 |
-| [Search-R1](search_r1/train.py) | `search-r1-train` → `search-r1-eval` | 完整训练与最终权重评测 |
-| [Search-o1](search_o1/runner.py) | `search-o1` | 两个分片及合并已核验 |
-| [TRN-R1-Zero](trn/train.py) | `trn-data` → `trn-train` → `trn-eval` | 完整训练与最终权重评测 |
-| [Graph Counselor](graph_methods/counselor.py) | `graph-counselor` | 已进入测试，未完成 |
-| [HippoRAG2](graph_methods/retrieval.py) | `openie` → `hipporag2` | 已完成共享抽取并进入测试 |
-| [RouteRAG](graph_methods/route_policy.py) | `openie` → `routerag` | 已进入策略训练，未完成 |
+| [Graph-CoT](Graph-CoT/) | 在图上交替推理和调用工具，最多交互 10 步 | `graph_cot/pred_*.jsonl`，汇总分数输出到终端 |
+| [Search-R1](Search-R1/) | GRPO 训练，每题采样 5 条轨迹，最多 2 轮，每次检索 3 篇文档 | `search_r1/eval_final/accuracy.json` |
+| [Search-o1](Search-o1/) | 交替生成搜索请求与阅读检索结果，最多 10 轮、5 次搜索，每次取 10 篇文档 | `search_o1/accuracy.json` |
+| [TRN-R1-Zero](TRN-R1-Zero/) | 每个训练节点最多采样 3 个邻居，每题采样 8 条轨迹，按样本难度加权奖励 | `trn-final/result.json` |
+| [Graph Counselor](Graph-Counselor/) | 通过规划、工具调用、评判与反思完成图探索 | `graph-counselor/result.json` |
+| [HippoRAG2](HippoRAG2/) | 从节点文本构建知识图谱，检索 5 篇文档作为分类依据 | `hipporag2/result.json` |
+| [RouteRAG](RouteRAG/) | 分两阶段训练文本与图检索策略，每题采样 5 条轨迹，最多 4 轮，每次检索 3 条结果 | `routerag/result.json` |
 
-## 1. 准备环境
+## 环境与数据
 
-在 Linux、Python 3.11 和 NVIDIA GPU 环境运行。先用标准库检查抽样结果，随后在虚拟环境中安装依赖。两个文件分别记录实际运行环境的主要包版本，不包含驱动、下载凭据或完整的间接依赖。请使用与 CUDA 匹配的 PyTorch 软件源。
+主环境使用 Linux、Python 3.11 和支持 BF16 的 NVIDIA GPU。依赖版本见 [requirements.txt](requirements.txt)。Search-o1 的推理环境单独安装。
+
+```bash
+python3.11 -m venv .venv
+source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+```
+
+按[数据准备说明](data/README.md)放置原始数据和模型文件。在仓库根目录运行以下命令，生成固定划分、节点文本、图结构和向量索引。
 
 ```bash
 ./run.sh check
-python3.11 -m venv .venv
-source .venv/bin/activate
-python3 -m pip install -r environments/main.txt
-```
-
-主环境使用 PyTorch 2.11.0、Transformers 5.9.0、vLLM 0.24.0。Search-o1 在独立环境中运行，详见下文。训练需要两张可用 GPU，评测及数据准备可单卡运行。默认 GPU 编号为 0 和 1，按实际可用资源覆盖。请先确认所选卡的显存和端口可用。
-
-## 2. 放置输入
-
-仓库不含模型、数据、训练权重、预测及索引。请使用与实验相同的本地数据包，保留原始行序。运行脚本离线加载模型。
-
-```text
-models/
-  Qwen3.5-4B/
-  e5-base-v2/
-  all-MiniLM-L6-v2/                 # TRN 难度计算
-data/
-  TAG-dataset-all_text.zip          # 固定划分用的原包
-  data_raw/                         # 同一压缩包解压后的内容
-    amazon-computers/
-    amazon-photo/
-    ogbn-products/
-    ogbn_arxiv/
-    PubMed_orig/
-  reference/ogbn_arxiv_titleabs.tsv.gz
-```
-
-arXiv 参考文件按 tar.gz 容器读取，通过论文 ID 对齐标题和摘要。电商节点使用 summary，缺失时使用 original。预处理根据语料行号构建向量索引，并把同一组向量保存为 Search-o1 的 NumPy 输入。
-
-```bash
 GPU=0 ./run.sh prepare
 ```
 
-准备完成后，`data/new-splits/` 存放抽样结果，`datasets/` 存放各方法的输入，`vectors/` 存放向量，`runs/` 存放运行状态和输出。不要将不同输入、权重或环境的输出合并到同一目录。
+## 实验设置
 
-## 3. 运行方法
+每个数据集使用种子 43 进行无放回抽样。训练集大小取节点数的 1% 并向下取整，从其余节点中抽取 5,000 个测试节点。实验不另设验证集。
 
-按需选择下列命令。TRN 和 Search-R1 分别从基础权重开始训练，只评测各自的最终适配器。
-
-```bash
-GPU=0 ./run.sh graph-cot
-
-GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh search-r1-train
-GPU=0 PORT=18439 ./run.sh search-r1-eval
-
-GPU=0 ./run.sh trn-data
-GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh trn-train
-GPU=0 ./run.sh trn-eval
-
-GPU=0 ./run.sh graph-counselor
-
-# 两种检索方法共同使用这次抽取的实体和关系
-GPU=0 ./run.sh openie
-GPU=0 ./run.sh hipporag2
-GPU=0 ./run.sh routerag
-```
-
-Search-o1 复用主环境生成的数据与向量。另开终端进入仓库，使用双卡机对应的 Python 环境。若本地默认软件源不提供 cu124 构建，先从匹配的 PyTorch 软件源安装对应构建。
-
-```bash
-python3.11 -m venv .venv-o1
-source .venv-o1/bin/activate
-python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cu124 -r environments/search-o1.txt
-GPU=0 ./run.sh search-o1
-```
-
-Search-o1 保留两组分片、种子和逐组采样逻辑，入口按顺序跑完两个分片再合并。TRN 评测使用同卡双进程，每个进程固定四条输入。脚本不会跨机器分发任务。
-
-## 4. 核验
-
-五套图分别用种子 43 抽取节点总数向下取整的 1% 作为训练集，再从其余节点中抽 5,000 个测试节点。共 3,785 个训练节点、25,000 个测试节点，无验证集。测试标签仅用于核验和计分，缺少有效分类的记录按错误计入分母。
-
-| 数据集 | 图节点 | 训练 | 测试 |
+| 数据集 | 节点数 | 训练节点 | 测试节点 |
 |---|---:|---:|---:|
 | Amazon-Computers | 87,229 | 872 | 5,000 |
 | Amazon-Photo | 48,362 | 483 | 5,000 |
 | OGBN-Products | 54,025 | 540 | 5,000 |
 | OGBN-Arxiv | 169,343 | 1,693 | 5,000 |
 | PubMed | 19,717 | 197 | 5,000 |
+| 合计 | 378,676 | 3,785 | 25,000 |
 
-`./run.sh check` 重新计算五份划分的 SHA-256。`python3 prepare/check.py --files --prompts` 进一步核对实际文件及 TRN 全部训练提示。结果位置、方法参数和验证边界见 [复现说明](docs/reproduction.md)。
+- **信息范围**　采用直推式节点分类设置。训练标签限于训练节点。全图节点文本和图结构可用于构建索引或查询邻居，具体访问方式由各方法决定。测试标签仅用于校验和评分。
+- **生成设置**　Search-R1 开启模型原生思考，其余方法关闭。方法提示词中的显式推理步骤保留。Graph-CoT 每步最多生成 160 个 token，其余方法单次生成上限为 2,048 个 token。
+- **评价指标**　准确率为预测正确的节点数除以测试节点总数。无法解析为有效类别的预测计为错误。每个数据集单独计分，总体准确率按全部 25,000 个测试节点计算。
+
+## 运行实验
+
+完成数据准备后，按需选择方法。下列命令均从仓库根目录执行。`GPU` 指定主卡，`ROLLOUT_GPU` 指定训练期间生成轨迹的另一张卡，`PORT` 指定本地推理服务端口。
+
+### Graph-CoT 与 Graph Counselor
+
+```bash
+GPU=0 ./run.sh graph-cot
+GPU=0 ./run.sh graph-counselor
+```
+
+Graph-CoT 按每个数据集 250 个节点分块评测。可用 `python3 Graph-CoT/score.py runs/graph_cot` 重新汇总预测。
+
+### Search-R1
+
+```bash
+GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh search-r1-train
+GPU=0 PORT=18439 ./run.sh search-r1-eval
+```
+
+### TRN-R1-Zero
+
+```bash
+GPU=0 ./run.sh trn-data
+GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh trn-train
+GPU=0 ./run.sh trn-eval
+```
+
+Search-R1 和 TRN-R1-Zero 分别从基础权重训练，每批 32 个问题，使用最终 LoRA 权重评测。TRN-R1-Zero 的训练提示使用种子 1024 构建，训练种子为 43。评测时同一张 GPU 上运行两个推理进程，每个进程每组处理 4 个节点。
+
+### Search-o1
+
+在新终端中进入仓库目录，使用[独立环境](Search-o1/requirements.txt)运行推理。程序依次处理两个分片，核对节点覆盖范围后合并预测。
+
+```bash
+python3.11 -m venv .venv-o1
+source .venv-o1/bin/activate
+python3 -m pip install --extra-index-url https://download.pytorch.org/whl/cu124 -r Search-o1/requirements.txt
+GPU=0 ./run.sh search-o1
+```
+
+### HippoRAG2 与 RouteRAG
+
+在主环境中任选一条命令即可独立运行对应方法。每条命令从节点语料抽取实体和关系，并在本方法的输出目录内建立索引。RouteRAG 还会生成策略训练样本并训练检索策略。
+
+```bash
+GPU=0 ./run.sh hipporag2
+GPU=0 ./run.sh routerag
+```
+
+## 方法间的重叠
+
+- [data/](data/) 统一生成原始节点编号、划分、文本语料和 E5 向量。Graph-CoT 和 Graph Counselor 读取相同的节点图。Search-R1、Search-o1、Graph-CoT 和 Graph Counselor 使用同一批文档向量，分别通过 FAISS 或 NumPy 检索。
+- Search-R1 与 TRN-R1-Zero 各自包含 `grpo_utils.py`，使用相同的分块算法计算生成序列的对数概率。两者的提示、奖励和训练权重各自独立。
+- TRN-R1-Zero、Graph Counselor、HippoRAG2 与 RouteRAG 各自包含模型加载、预测存储和计分代码，以便独立运行。
+- HippoRAG2 与 RouteRAG 采用相同的 OpenIE 提示词和抽取参数，批量上限为 96。两者分别在 `runs/hipporag2/` 和 `runs/routerag/` 保存抽取记录、索引和预测。运行两种方法会分别执行一次全图抽取，需要为两份缓存预留磁盘空间。
+
+## 参考文献
+
+| 论文 | 上游实现 |
+|---|---|
+| [Graph Chain-of-Thought: Augmenting Large Language Models by Reasoning on Graphs](https://aclanthology.org/2024.findings-acl.11/) | [Graph-CoT](https://github.com/PeterGriffinJin/Graph-CoT) |
+| [Search-R1: Training LLMs to Reason and Leverage Search Engines with Reinforcement Learning](https://arxiv.org/abs/2503.09516) | [Search-R1](https://github.com/PeterGriffinJin/Search-R1) |
+| [Search-o1: Agentic Search-Enhanced Large Reasoning Models](https://aclanthology.org/2025.emnlp-main.276/) | [Search-o1](https://github.com/RUC-NLPIR/Search-o1) |
+| [TRN-R1-Zero: Text-rich Network Reasoning via LLMs with Reinforcement Learning Only](https://aclanthology.org/2026.acl-long.823/) | [TRN-R1-Zero](https://github.com/superallen13/TRN-R1-Zero) |
+| [Graph Counselor: Adaptive Graph Exploration via Multi-Agent Synergy](https://arxiv.org/abs/2506.03939) | [Graph Counselor](https://github.com/gjq100/Graph-Counselor) |
+| [From RAG to Memory: Non-Parametric Continual Learning for Large Language Models](https://arxiv.org/abs/2502.14802) | [HippoRAG2](https://github.com/OSU-NLP-Group/HippoRAG) |
+| [RouteRAG: Efficient Retrieval-Augmented Generation from Text and Graph via Reinforcement Learning](https://aclanthology.org/2026.findings-acl.1502/) | [RouteRAG](https://github.com/YucanGuo/RouteRAG) |
+
+相关上游项目的许可文件见 [licenses/](licenses/)。
