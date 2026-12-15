@@ -72,7 +72,7 @@ def main():
     run = Path(args.out)
     assert args.max_new == 2048 and args.max_batches == -1 and args.seed == 43
     assert os.environ['CUDA_VISIBLE_DEVICES'] == args.gpu_train != args.gpu_rollout
-    config=dict(vars(args),enable_thinking=False,sampler_seed=0)
+    config=dict(vars(args),enable_thinking=False,sampler_seed=0,reward_input="completion_only")
     (run/'config.json').write_text(json.dumps(config,indent=2))
     ckpt_dir = os.path.join(args.out, "ckpt")
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -200,8 +200,7 @@ def main():
             trunc.append(p)
         prompts = trunc
         prompt_ids = [tok(p, add_special_tokens=False).input_ids for p in prompts]
-        # text the template prefills after the assistant header (e.g. "<think>\n");
-        # it is part of the model's output and must be scored together with the completion
+        # The chat template belongs to the prompt. Keep it for auditing only.
         prefills = [p.split("<|im_start|>assistant\n")[-1] if "<|im_start|>assistant\n" in p else ""
                     for p in prompts]
         out = post(f"http://127.0.0.1:{args.port}/v1/completions",
@@ -226,8 +225,8 @@ def main():
         samples = []
         for i, r in enumerate(rows):
             for j in range(args.n):
-                full_text = prefills[i] + comps[i][j]
-                res = margin_score(data_source=r["data_source"], solution_str=full_text,
+                completion = comps[i][j]
+                res = margin_score(data_source=r["data_source"], solution_str=completion,
                                    ground_truth=r["reward_model"]["ground_truth"],
                                    extra_info=r["extra_info"])
                 rewards[i, j] = float(res["score"])
@@ -238,7 +237,7 @@ def main():
                 assert ntok==len(old_lp[i][j]) and np.isfinite(old_lp[i][j]).all()
                 trunc[i,j]=choice['finish_reason']=='length'
                 dataset,nid=node_map[idx[i]]
-                pred=extract_solution(full_text)
+                pred=extract_solution(completion)
                 records.append(dict(dataset=dataset,node_id=nid,sample=j,pred=pred,gold=r['reward_model']['ground_truth'],
                     valid=pred in {str(k) for k in range(counts[dataset])},correct=bool(accs[i,j]),raw=comps[i][j],
                     prefill=prefills[i],finish_reason=choice['finish_reason'],tokens=ntok,hardness=float(hard[i])))
@@ -246,7 +245,7 @@ def main():
                     samples.append({"dataset": r["data_source"], "hardness": float(hard[i]),
                                     "gold": r["reward_model"]["ground_truth"],
                                     "reward": float(res["score"]), "acc": float(res["acc_score"]),
-                                    "ntok": ntok, "text": full_text})
+                                    "ntok": ntok, "text": completion})
         if samples:
             with open(os.path.join(args.out, "completion_samples.jsonl"), "a") as sf:
                 for s in samples:

@@ -20,6 +20,7 @@ O=R/'eval_final_inputs'
 NAMES=('amazon-computers','amazon-photo','ogbn-products','ogbn-arxiv','pubmed')
 sys.path.insert(0,str(W/'TRN-R1-Zero'))
 from trn_r1_zero.prompts import build_training_dataset as builder
+from trn_r1_zero.reward.nc import correct_format, extract_solution
 
 def digest(p):
     h=hashlib.sha256()
@@ -43,6 +44,13 @@ def audit():
         with gzip.open(R/f'rollout_{i+1:04}.json.gz') as f:roll=json.load(f)
         recs=roll['records']
         assert [(x['dataset'],x['node_id'],x['sample']) for x in recs]==[(n['dataset'],n['node_id'],s) for n in nodes for s in range(8)]
+        for row,reward in zip(recs, np.asarray(roll['rewards']).ravel(), strict=True):
+            raw = row['raw']
+            assert extract_solution(raw) == row['pred']
+            correct = correct_format(raw) and row['pred'] == str(row['gold'])
+            assert correct == row['correct']
+            expected = 10 * row['hardness'] * (0.1 + int(correct)) if correct_format(raw) else 0.
+            assert math.isclose(float(reward),expected,rel_tol=1e-5,abs_tol=1e-7)
         for key,field in [('valid','valid'),('correct','correct')]:
             assert sum(bool(x[field]) for x in recs)==m[key]
         assert sum(x['finish_reason']=='length' for x in recs)==m['truncated']
@@ -74,6 +82,7 @@ def prepare():
     labels={}
     counts={}
     config=read(R/'config.json')
+    assert config['reward_input']=='completion_only'
     assert config['enable_thinking'] is False and config['max_new']==2048 and config['max_prompt']==4096
     for name in NAMES:
         split=read(W/'data/new-splits'/f'{name}.json')

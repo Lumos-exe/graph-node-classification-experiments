@@ -37,12 +37,15 @@ case "$task" in
     python3 Search-o1/merge.py ;;
   trn-data)
     export PYTHONPATH="$PWD/TRN-R1-Zero${PYTHONPATH:+:$PYTHONPATH}"
+    [[ ! -e runs/trn/config.json ]] || { echo 'Existing TRN run. Use a clean run directory.' >&2; exit 2; }
+    python3 data/method_inputs.py --trn-only
     python3 -m trn_r1_zero.prompts.build_training_dataset --mode train --datasets "${names[@]}" \
-        --tag-root datasets/trn/tags --neighbors 3 --augmentations 1 --seed 1024 --system simple \
+        --tag-root datasets/trn/tags --neighbors 3 --fix_k --augmentations 1 --seed 1024 --system simple \
+        --score-device cuda --score-sgc-layers 1 \
         --score-encoder "$PWD/models/all-MiniLM-L6-v2" --save-dir datasets/trn/prompts_aug1
-    python3 data/check.py --files --prompts
     python3 -m trn_r1_zero.prompts.data_preprocessing --dataset_name datasets/trn/prompts_aug1/multi_train_nei3_prompts \
-        --splits train --out_dir datasets/trn/verl_aug1 ;;
+        --splits train --out_dir datasets/trn/verl_aug1
+    python3 data/check.py --files --prompts ;;
   trn-train|search-r1-train)
     [[ "$gpu" != "$rollout" ]] || { echo 'Choose distinct GPU and ROLLOUT_GPU' >&2; exit 2; }
     [[ "$task" == trn-train ]] && method=trn || method=search_r1

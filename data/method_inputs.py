@@ -20,22 +20,29 @@ def read_common(name):
     return texts, labels, label_names, edges, meta
 
 
-def main():
+def build_trn_edge_index(edges, num_nodes):
+    """Store both directions of every non-loop pair for sampling and SGC."""
+    ei = torch.as_tensor(edges, dtype=torch.long)
+    if ei.ndim != 2 or ei.shape[0] != 2 or num_nodes <= 0:
+        raise ValueError("Expected edge_index with shape [2, E] and a positive node count")
+    if ei.numel() and (ei.min() < 0 or ei.max() >= num_nodes):
+        raise ValueError("TRN edge endpoint outside node range")
+    u, v = ei[:, ei[0] != ei[1]]
+    keys = torch.unique(torch.cat((u * num_nodes + v, v * num_nodes + u)), sorted=True)
+    result = torch.stack((keys // num_nodes, keys % num_nodes))
+    if not torch.equal(keys, (result[1] * num_nodes + result[0]).sort().values):
+        raise ValueError("TRN edge_index is missing reverse edges")
+    return result
+
+
+def build_trn_tags():
     # ---------- TRN tags ----------
     out = D / "trn" / "tags"; out.mkdir(parents=True, exist_ok=True)
     for name in NAMES:
-        texts, labels, label_names, edges, meta = read_common(name)
+        texts, labels, label_names, edges, _ = read_common(name)
         N = len(labels)
         split = json.loads((SPL / f"{name}.json").read_text())
-        ei = torch.tensor(edges, dtype=torch.long)
-        if meta["directed"]:
-            ei = torch.cat([ei, ei.flip(0)], dim=1)
-        # dedupe + drop self loops
-        key = ei[0] * N + ei[1]
-        key = torch.unique(key)
-        ei = torch.stack([key // N, key % N], dim=0)
-        keep = ei[0] != ei[1]
-        ei = ei[:, keep]
+        ei = build_trn_edge_index(edges, N)
         y = torch.tensor(labels, dtype=torch.long)
         tm = torch.zeros(N, dtype=torch.bool); tm[torch.tensor(split["train_ids"])] = True
         te = torch.zeros(N, dtype=torch.bool); te[torch.tensor(split["test_ids"])] = True
@@ -45,6 +52,15 @@ def main():
         torch.save(tag, out / f"{name}.pt")
         print("trn", name, "N", N, "E", ei.size(1), "train", int(tm.sum()), "test", int(te.sum()))
 
+
+def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--trn-only", action="store_true")
+    args = parser.parse_args()
+    build_trn_tags()
+    if args.trn_only:
+        return
     # ---------- Search-R1 parquet ----------
     for split_name in ("train", "test"):
         (D / "search_r1" / split_name).mkdir(parents=True, exist_ok=True)
