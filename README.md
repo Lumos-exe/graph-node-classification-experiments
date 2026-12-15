@@ -2,19 +2,19 @@
 
 本项目在五个文本属性图上比较七种图推理与检索增强方法。给定目标节点的文本和候选类别，模型可以按各自的方法查询图结构、检索相关文档或利用训练节点学习推理策略，最终预测一个类别。所有方法使用 Qwen3.5-4B 和相同的训练、测试节点划分。
 
-## 方法
+## 方法与实验设置
 
-每个目录包含一种方法的实现。下表列出面向节点分类任务的主要设置及结果位置，路径均相对于 `runs/`。
+各方法的 README 对照原作者发布的代码与示例脚本，列出本次改动、参数和复现命令。生成上限指每次模型调用最多生成的 token 数。
 
-| 方法 | 主要设置 | 评测结果 |
-|---|---|---|
-| [Graph-CoT](Graph-CoT/) | 在图上交替推理和调用工具，最多交互 10 步 | `graph_cot/pred_*.jsonl`，汇总分数输出到终端 |
-| [Search-R1](Search-R1/) | GRPO 训练，每题采样 5 条轨迹，最多 2 轮，每次检索 3 篇文档 | `search_r1/eval_final/accuracy.json` |
-| [Search-o1](Search-o1/) | 交替生成搜索请求与阅读检索结果，最多 10 轮、5 次搜索，每次取 10 篇文档 | `search_o1/accuracy.json` |
-| [TRN-R1-Zero](TRN-R1-Zero/) | 每个训练节点最多采样 3 个邻居，每题采样 8 条轨迹，按样本难度加权奖励 | `trn-final/result.json` |
-| [Graph Counselor](Graph-Counselor/) | 通过规划、工具调用、评判与反思完成图探索 | `graph-counselor/result.json` |
-| [HippoRAG2](HippoRAG2/) | 从节点文本构建知识图谱，检索 5 篇文档作为分类依据 | `hipporag2/result.json` |
-| [RouteRAG](RouteRAG/) | 分两阶段训练文本与图检索策略，每题采样 5 条轨迹，最多 4 轮，每次检索 3 条结果 | `routerag/result.json` |
+| 方法 | 本次任务适配 | 训练标签的用途 | 主要设置 | 原生思考 | 生成上限 |
+|---|---|---|---|---|---:|
+| [Graph-CoT](Graph-CoT/README.md) | 用图工具查询目标节点，将推理和动作合并生成 | 每个图取 1 个节点作示例 | 最多 10 步，文本检索取 1 个节点 | 关 | 160 |
+| [Search-R1](Search-R1/README.md) | 在当前图的节点文本库中搜索，按类别匹配计算奖励 | GRPO 训练 | 每题 5 条轨迹，最多 2 轮，检索取 3 篇 | 开 | 2,048 |
+| [Search-o1](Search-o1/README.md) | 用节点语料替代网页，将检索结果提炼后写回推理过程 | 无需标签训练 | 最多 10 轮、5 次搜索，每次取 10 篇 | 关 | 2,048 |
+| [TRN-R1-Zero](TRN-R1-Zero/README.md) | 混合五个图的训练节点，输入目标和一跳邻居文本 | GRPO 训练，按邻居增益加权 | 每节点 1 份训练提示，最多 3 个邻居，每题 8 条轨迹 | 关 | 2,048 |
+| [Graph Counselor](Graph-Counselor/README.md) | 用同一个模型承担规划、执行、评判与反思 | 无需标签训练 | 每次尝试最多 10 步，最多反思 2 次 | 关 | 2,048 |
+| [HippoRAG2](HippoRAG2/README.md) | 从节点文本构建知识图谱，检索文档辅助分类 | 无需标签训练 | 每题取 5 篇文档，贪心解码 | 关 | 2,048 |
+| [RouteRAG](RouteRAG/README.md) | 学习在文本和知识图谱之间选择检索方式 | 两阶段 GRPO 训练 | 每题 5 条轨迹，最多 4 轮，每次取 3 篇 | 关 | 2,048 |
 
 ## 环境与数据
 
@@ -43,7 +43,7 @@ python3 -m pip install -r requirements.txt
 GPU=0 ./run.sh prepare
 ```
 
-## 实验设置
+## 数据划分与评价
 
 每个数据集使用种子 43 进行无放回抽样。训练集大小取节点数的 1% 并向下取整，从其余节点中抽取 5,000 个测试节点。实验不另设验证集。
 
@@ -56,9 +56,11 @@ GPU=0 ./run.sh prepare
 | PubMed | 19,717 | 197 | 5,000 |
 | 合计 | 378,676 | 3,785 | 25,000 |
 
-- **信息范围**　采用直推式节点分类设置。训练标签限于训练节点。全图节点文本和图结构可用于构建索引或查询邻居，具体访问方式由各方法决定。测试标签仅用于校验和评分。
-- **生成设置**　Search-R1 开启模型原生思考，其余方法关闭。方法提示词中的显式推理步骤保留。Graph-CoT 每步最多生成 160 个 token，其余方法单次生成上限为 2,048 个 token。
-- **评价指标**　准确率为预测正确的节点数除以测试节点总数。无法解析为有效类别的预测计为错误。每个数据集单独计分，总体准确率按全部 25,000 个测试节点计算。
+**信息范围**　采用直推式节点分类设置。每个图仅使用 1% 节点的标签进行监督。检索库可以包含测试节点的文本，原图查询可以访问测试节点的邻接关系。测试节点的真实类别不作为模型输入、检索内容或训练奖励。
+
+**训练与推理**　Search-R1、TRN-R1-Zero 和 RouteRAG 各自从 Qwen3.5-4B 开始训练，将 3,785 个训练节点遍历一遍，每批 32 题，共 119 个采样批次。三者使用独立的 LoRA 权重，秩为 16，alpha 为 32，学习率为 `1e-6`，KL 系数为 0.001，评测使用各自的最终权重。关闭原生思考时仍保留方法提示词要求的显式推理步骤。
+
+**评价指标**　每个数据集的准确率为正确预测数除以 5,000，整体准确率为全部正确预测数除以 25,000。各方法按自己的输出格式解析类别，无法解析的预测计错。类别名称、编号和答案标签的具体匹配规则见各方法的 README。
 
 ## 运行实验
 
@@ -88,7 +90,7 @@ GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh trn-train
 GPU=0 ./run.sh trn-eval
 ```
 
-Search-R1 和 TRN-R1-Zero 分别从基础权重训练，每批 32 个问题，使用最终 LoRA 权重评测。TRN-R1-Zero 的训练提示使用种子 1024 构建，训练种子为 43。评测时同一张 GPU 上运行两个推理进程，每个进程每组处理 4 个节点。
+TRN-R1-Zero 的训练提示使用种子 1024 构建，训练种子为 43。评测时同一张 GPU 上运行两个推理进程，每个进程每组处理 4 个节点。
 
 ### Search-o1
 
@@ -107,12 +109,24 @@ GPU=0 ./run.sh hipporag2
 GPU=0 ./run.sh routerag
 ```
 
+## 评测输出
+
+| 方法 | 结果路径 |
+|---|---|
+| Graph-CoT | `runs/graph_cot/pred_*.jsonl`，汇总准确率输出到终端 |
+| Search-R1 | `runs/search_r1/eval_final/accuracy.json` |
+| Search-o1 | `runs/search_o1/accuracy.json` |
+| TRN-R1-Zero | `runs/trn-final/result.json` |
+| Graph Counselor | `runs/graph-counselor/result.json` |
+| HippoRAG2 | `runs/hipporag2/result.json` |
+| RouteRAG | `runs/routerag/result.json` |
+
 ## 方法间的重叠
 
 - [data/](data/) 统一生成原始节点编号、划分、文本语料和 E5 向量。Graph-CoT 和 Graph Counselor 读取相同的节点图。Search-R1、Search-o1、Graph-CoT 和 Graph Counselor 使用同一批文档向量，分别通过 FAISS 或 NumPy 检索。
 - Search-R1 与 TRN-R1-Zero 各自包含 `grpo_utils.py`，使用相同的分块算法计算生成序列的对数概率。两者的提示、奖励和训练权重各自独立。
 - TRN-R1-Zero、Graph Counselor、HippoRAG2 与 RouteRAG 各自包含模型加载、预测存储和计分代码，以便独立运行。
-- HippoRAG2 与 RouteRAG 采用相同的 OpenIE 提示词和抽取参数，批量上限为 96。两者分别在 `runs/hipporag2/` 和 `runs/routerag/` 保存抽取记录、索引和预测。运行两种方法会分别执行一次全图抽取，需要为两份缓存预留磁盘空间。
+- HippoRAG2 与 RouteRAG 从全图节点文本中抽取实体和关系，使用相同的 OpenIE 提示词和参数，批量上限为 96。对照实验复用了同一份抽取结果，两种方法分别建立索引。仓库提供独立入口，各自在 `runs/hipporag2/` 和 `runs/routerag/` 生成并保存抽取结果、索引和预测。
 
 ## 参考文献
 
