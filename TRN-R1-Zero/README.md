@@ -34,4 +34,6 @@ GPU=0 ROLLOUT_GPU=1 PORT=18438 ./run.sh trn-train
 GPU=0 ./run.sh trn-eval
 ```
 
+`trn-data` 调用[图构建脚本](../data/method_inputs.py)生成双向边，供邻居采样和 SGC 传播共同使用。[数据校验脚本](../data/check.py)从原始边表独立重建双向边集，核对五张图的边及 3,785 个训练节点的提示。可在训练前单独运行 `python3 data/check.py --files --prompts` 复核。
+
 [训练程序](train.py)调用[格式与正确性奖励](trn_r1_zero/reward/nc.py)和[增益加权函数](trn_r1_zero/reward/nc_margin.py)。[评测准备](prepare_eval.py)核对训练批次及最终权重，写入 `runs/trn/eval_final_inputs/`。[评测程序](evaluate.py)按[类别解析规则](validation.py)计分，汇总结果位于 `runs/trn-final/result.json`。
