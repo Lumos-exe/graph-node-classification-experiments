@@ -1,6 +1,6 @@
 import json
 import importlib.util
-from common import BASE,S,NAMES,classes,corpus,records,splits,write
+from common import WORK,check_run,S,NAMES,classes,corpus,records,splits,write
 
 def prepare():
     for mod in ('torch','transformers','numpy','pyarrow'):
@@ -11,7 +11,8 @@ def prepare():
     import pyarrow.parquet as pq
     train_rows=[]
     manifest={}
-    directory=BASE/'routerag/inputs'
+    check_run()
+    directory=WORK/'inputs'
     directory.mkdir(parents=True,exist_ok=True)
     for name in NAMES:
         train,test,total=splits(name)

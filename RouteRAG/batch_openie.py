@@ -5,13 +5,13 @@ import json
 import os
 import re
 
-from common import BASE, S, PYTHON, read
+from common import WORK, S, PYTHON, read
 from openie import parse
 
 
 class Engine:
     def __init__(self, batch_size=32):
-        cache = BASE / 'routerag' / 'openie-runtime'
+        cache = WORK / 'openie-runtime'
         cache.mkdir(exist_ok=True)
         for key in ('XDG_CACHE_HOME', 'VLLM_CACHE_ROOT', 'TRITON_CACHE_DIR', 'TORCHINDUCTOR_CACHE_DIR', 'CUDA_CACHE_PATH'):
             os.environ[key] = str(cache / key)

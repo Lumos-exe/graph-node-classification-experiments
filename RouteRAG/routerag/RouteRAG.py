@@ -1375,10 +1375,10 @@ If I want to give the final answer, I should put the answer between <answer> and
         self.passage_node_idxs = [igraph_name_to_idx[node_key] for node_key in self.passage_node_keys] # a list of backbone passage node index
 
         logger.info("Loading embeddings.")
-        self.entity_embeddings = np.array(self.entity_embedding_store.get_embeddings(self.entity_node_keys))
-        self.passage_embeddings = np.array(self.chunk_embedding_store.get_embeddings(self.passage_node_keys))
+        self.entity_embeddings = np.asarray(self.entity_embedding_store.get_embeddings(self.entity_node_keys))
+        self.passage_embeddings = np.asarray(self.chunk_embedding_store.get_embeddings(self.passage_node_keys))
 
-        self.fact_embeddings = np.array(self.fact_embedding_store.get_embeddings(self.fact_node_keys))
+        self.fact_embeddings = np.asarray(self.fact_embedding_store.get_embeddings(self.fact_node_keys))
 
         all_openie_info, chunk_keys_to_process = self.load_existing_openie([])
 
@@ -1541,11 +1541,20 @@ If I want to give the final answer, I should put the answer between <answer> and
         top_k_phrases_keys = set(
             [compute_mdhash_id(content=top_k_phrase, prefix="entity-") for top_k_phrase in top_k_phrases])
 
-        for phrase_key in self.node_name_to_vertex_idx:
-            if phrase_key not in top_k_phrases_keys:
-                phrase_id = self.node_name_to_vertex_idx.get(phrase_key, None)
-                if phrase_id is not None:
-                    all_phrase_weights[phrase_id] = 0.0
+        if getattr(self, 'fast_eval', False):
+            # Only the linked entities can retain nonzero reset weights.
+            keep = [self.node_name_to_vertex_idx[key] for key in top_k_phrases_keys
+                    if key in self.node_name_to_vertex_idx]
+            selected = all_phrase_weights[keep]
+            all_phrase_weights.fill(0)
+            all_phrase_weights[keep] = selected
+
+        else:
+            for phrase_key in self.node_name_to_vertex_idx:
+                if phrase_key not in top_k_phrases_keys:
+                    phrase_id = self.node_name_to_vertex_idx.get(phrase_key, None)
+                    if phrase_id is not None:
+                        all_phrase_weights[phrase_id] = 0.0
 
         assert np.count_nonzero(all_phrase_weights) == len(linking_score_map.keys())
         return all_phrase_weights, linking_score_map
@@ -1582,8 +1591,13 @@ If I want to give the final answer, I should put the answer between <answer> and
         # Assigning phrase weights based on selected facts from previous steps.
         linking_score_map = {}  # from phrase to the average scores of the facts that contain the phrase
         phrase_scores = {}  # store all fact scores for each phrase regardless of whether they exist in the knowledge graph or not
-        phrase_weights = np.zeros(len(self.graph.vs['name']))
-        passage_weights = np.zeros(len(self.graph.vs['name']))
+        if getattr(self, 'fast_eval', False):
+            phrase_weights = np.zeros(self.graph.vcount())
+            passage_weights = np.zeros(self.graph.vcount())
+
+        else:
+            phrase_weights = np.zeros(len(self.graph.vs['name']))
+            passage_weights = np.zeros(len(self.graph.vs['name']))
 
         for rank, f in enumerate(top_k_facts):
             subject_phrase = f[0].lower()
@@ -1621,22 +1635,31 @@ If I want to give the final answer, I should put the answer between <answer> and
         dpr_sorted_doc_ids, dpr_sorted_doc_scores = self.dense_passage_retrieval(query)
         normalized_dpr_sorted_scores = min_max_normalize(dpr_sorted_doc_scores)
 
-        for i, dpr_sorted_doc_id in enumerate(dpr_sorted_doc_ids.tolist()):
-            passage_node_key = self.passage_node_keys[dpr_sorted_doc_id]
-            passage_dpr_score = normalized_dpr_sorted_scores[i]
-            passage_node_id = self.node_name_to_vertex_idx[passage_node_key]
-            passage_weights[passage_node_id] = passage_dpr_score * passage_node_weight
-            passage_node_text = self.chunk_embedding_store.get_row(passage_node_key)["content"]
-            linking_score_map[passage_node_text] = passage_dpr_score * passage_node_weight
+        if getattr(self, 'fast_eval', False):
+            # passage_node_idxs follows passage_node_keys. The original text-keyed
+            # debug ranking is discarded before PPR and never affects its inputs.
+            vertices = np.asarray(self.passage_node_idxs, dtype=np.intp)[dpr_sorted_doc_ids]
+            passage_weights[vertices] = normalized_dpr_sorted_scores * passage_node_weight
+            node_weights = phrase_weights + passage_weights
+            assert np.any(node_weights > 0), f'No phrases found for {top_k_facts}'
 
-        # Combining phrase and passage scores into one array for PPR
-        node_weights = phrase_weights + passage_weights
+        else:
+            for i, dpr_sorted_doc_id in enumerate(dpr_sorted_doc_ids.tolist()):
+                passage_node_key = self.passage_node_keys[dpr_sorted_doc_id]
+                passage_dpr_score = normalized_dpr_sorted_scores[i]
+                passage_node_id = self.node_name_to_vertex_idx[passage_node_key]
+                passage_weights[passage_node_id] = passage_dpr_score * passage_node_weight
+                passage_node_text = self.chunk_embedding_store.get_row(passage_node_key)["content"]
+                linking_score_map[passage_node_text] = passage_dpr_score * passage_node_weight
 
-        # Recording top 30 facts in linking_score_map
-        if len(linking_score_map) > 30:
-            linking_score_map = dict(sorted(linking_score_map.items(), key=lambda x: x[1], reverse=True)[:30])
+            # Combining phrase and passage scores into one array for PPR
+            node_weights = phrase_weights + passage_weights
 
-        assert sum(node_weights) > 0, f'No phrases found in the graph for the given facts: {top_k_facts}'
+            # Recording top 30 facts in linking_score_map
+            if len(linking_score_map) > 30:
+                linking_score_map = dict(sorted(linking_score_map.items(), key=lambda x: x[1], reverse=True)[:30])
+
+            assert sum(node_weights) > 0, f'No phrases found in the graph for the given facts: {top_k_facts}'
 
         # Running PPR algorithm based on the passage and phrase weights previously assigned
         ppr_start = time.time()

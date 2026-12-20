@@ -39,7 +39,7 @@ def records(name):
             yield json.loads(line)
 
 def space():
-    if shutil.disk_usage(BASE).free < 4 * 1024**3:
+    if shutil.disk_usage(WORK).free < 4 * 1024**3:
         raise RuntimeError('Less than 4 GiB available on experiment volume')
 
 class Store:
@@ -79,3 +79,69 @@ def finish_scores(work,scores):
     correct=sum(v['correct'] for v in scores.values())
     total=sum(v['total'] for v in scores.values())
     write(work/'result.json',dict(stage='evaluation',datasets=scores,correct=correct,total=total,accuracy=correct/total))
+
+
+WORK = Path(os.getenv('ROUTERAG_RUN_DIR') or BASE / 'routerag').resolve()
+REUSE = bool(os.getenv('ROUTERAG_INDEX_ROOT'))
+INDEX = Path(os.getenv('ROUTERAG_INDEX_ROOT') or WORK).resolve()
+
+
+def generation_batch():
+    value = int(os.getenv('ROUTERAG_GENERATION_BATCH', '5'))
+    if not 1 <= value <= 5:
+        raise ValueError('ROUTERAG_GENERATION_BATCH must be between 1 and 5')
+    return value
+
+
+def check_run():
+    if REUSE and (WORK == INDEX or INDEX in WORK.parents or WORK in INDEX.parents):
+        raise ValueError('Choose a separate ROUTERAG_RUN_DIR outside the existing index tree')
+    marker = WORK / 'protocol.json'
+    config = dict(objective="grpo-masked-entropy-warmup",interactions=4, last_turn=True, eval='deepqa', seed=43,
+                  generation_batch=generation_batch(), index=str(INDEX))
+    if marker.exists():
+        if read(marker) != config:
+            raise ValueError('Run configuration changed. Choose a new ROUTERAG_RUN_DIR.')
+    else:
+        if any((WORK / item).exists() for item in ('training.pt','training_config.json',
+                                                   'records.sqlite','final-adapter','result.json')):
+            raise ValueError('Existing run without matching protocol. Choose a new ROUTERAG_RUN_DIR.')
+        WORK.mkdir(parents=True, exist_ok=True)
+        write(marker, config)
+
+
+def verify_index(name, total):
+    import pyarrow.parquet as pq
+    root = INDEX / name
+    db = root / 'Qwen3.5-4B_e5-base-v2'
+    if read(root / 'indexed.json')['documents'] != total:
+        raise ValueError(f'{name}: index size mismatch')
+    required = [root / 'openie_results_ner_Qwen3.5-4B.json']
+    vectors = [db / 'entity_embeddings/vdb_entity.parquet']
+    if name == 'ogbn-arxiv' and (root / 'compact-enabled.json').is_file():
+        required.extend(db / 'compact-v1' / f for f in ('complete.json','pairs','weights'))
+        blocks = sorted((db / 'fact_embeddings/checked-blocks-v1').glob('part-*.parquet'))
+        if not blocks:
+            raise FileNotFoundError('Missing arXiv fact blocks')
+        vectors.extend(blocks)
+    else:
+        required.append(db / 'graph.pickle')
+        vectors.append(db / 'fact_embeddings/vdb_fact.parquet')
+    for file in required:
+        if not file.is_file() or not file.stat().st_size:
+            raise FileNotFoundError(file)
+    for file in vectors:
+        if not pq.read_metadata(file).num_rows:
+            raise ValueError(f'Empty index file {file}')
+    with corpus(name).open() as stream:
+        expected = {f"Node {r['id']}\n{r['contents']}" for r in map(json.loads, stream)}
+    with pq.ParquetFile(db / 'chunk_embeddings/vdb_chunk.parquet') as chunks:
+        if chunks.metadata.num_rows != total:
+            raise ValueError(f'{name}: wrong chunk count')
+        for batch in chunks.iter_batches(columns=['content'], batch_size=2048):
+            for text in batch.column(0).to_pylist():
+                if text not in expected:
+                    raise ValueError(f'{name}: mismatched or duplicate document')
+                expected.remove(text)
+    if expected:
+        raise ValueError(f'{name}: missing documents')

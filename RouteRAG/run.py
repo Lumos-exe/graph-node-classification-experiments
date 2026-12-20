@@ -1,7 +1,7 @@
 """Train the retrieval policy and evaluate RouteRAG on node classification."""
 import shutil
 
-from common import space, write
+from common import REUSE, space, write
 from retrieval import evaluate
 
 
@@ -12,6 +12,8 @@ def open_graph(work, llm, encoder, documents):
 
     space()
     path = work / 'openie_results_ner_Qwen3.5-4B.json'
+    if REUSE and (not path.is_file() or not (work / 'indexed.json').is_file()):
+        raise FileNotFoundError(f'Incomplete index at {work}')
     if not path.exists():
         temp = path.with_suffix('.partial')
         shutil.copyfile(work / 'openie_cache.json', temp)
@@ -25,6 +27,8 @@ def open_graph(work, llm, encoder, documents):
     graph = factory(global_config=cfg, reader_name='Qwen3.5-4B', save_dir=str(work),
                     llm_model_name='Qwen3.5-4B', embedding_model_name='e5-base-v2')
     if not (work / 'indexed.json').exists():
+        if REUSE:
+            raise RuntimeError('Refusing to rebuild an existing index')
         graph.index(documents)
         write(work / 'indexed.json', dict(documents=len(documents)))
     graph.prepare_retrieval_objects()

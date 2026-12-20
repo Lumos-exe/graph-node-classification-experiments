@@ -12,7 +12,7 @@ export CUDA_VISIBLE_DEVICES="$gpu"
 names=(amazon-computers amazon-photo ogbn-products ogbn-arxiv pubmed)
 if [[ $task == check ]]; then exec python3 data/check.py; fi
 if [[ $task == help ]]; then
-    echo 'Usage: ./run.sh {check|prepare|trn-data|trn-train|trn-eval|search-r1-train|search-r1-eval|graph-cot|search-o1|hipporag2|routerag|graph-counselor}'
+    echo 'Usage: ./run.sh {check|prepare|trn-data|trn-train|trn-eval|search-r1-train|search-r1-eval|graph-cot|search-o1|hipporag2|routerag|routerag-sample|graph-counselor|counselor-pilot}'
     exit 0
 fi
 mkdir -p runs .cache
@@ -64,13 +64,15 @@ case "$task" in
   search-r1-eval)
     python3 -u Search-R1/evaluate.py --adapter runs/search_r1/ckpt/final --out runs/search_r1/eval_final \
         --gpu "$gpu" --port "${PORT:-18439}" --max-new 2048 ;;
+  counselor-pilot) python3 -u Graph-Counselor/pilot.py ;;
+  routerag-sample) python3 -u RouteRAG/sample.py ;;
   graph-counselor) python3 -u Graph-Counselor/evaluate.py ;;
   hipporag2)
     python3 -u HippoRAG2/extract.py
     python3 -u HippoRAG2/evaluate.py ;;
   routerag)
     python3 RouteRAG/prepare.py
-    python3 -u RouteRAG/extract.py
+    if [[ -z ${ROUTERAG_INDEX_ROOT:-} ]]; then python3 -u RouteRAG/extract.py; fi
     python3 -u RouteRAG/run.py ;;
   *) echo 'Unknown task. See ./run.sh help' >&2; exit 2 ;;
 esac

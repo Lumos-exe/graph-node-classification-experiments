@@ -11,9 +11,10 @@ import zlib
 from contextlib import closing
 
 from batch_openie import Engine, extract_batch, templates, recover_failed_stage
-from common import BASE, NAMES, Store, corpus, read, space, splits, write
+from common import WORK, REUSE, NAMES, Store, corpus, read, space, splits, write
 
-WORK = BASE / 'routerag'
+if REUSE:
+    raise SystemExit('Index reuse requested. Skip extraction.')
 POOL = WORK / 'openie'
 
 

@@ -1,20 +1,19 @@
 """Node classification and scoring for RouteRAG."""
 import gc
 import json
-import re
 
 from common import (
-    BASE, NAMES, Store, classes, corpus, finish_scores, score_dataset,
+    WORK, INDEX, REUSE, verify_index, check_run, NAMES, Store, classes, corpus, finish_scores, score_dataset,
     space, splits, write,
 )
 
 
-def parse_answer(raw, options):
-    answers = re.findall(r'<answer>\s*(.*?)\s*</answer>', raw, re.I | re.S)
-    if not answers:
-        return None
-    return next((c for c in options if c.casefold() == answers[-1].strip().casefold()), None)
-
+def check_extraction(work):
+    if not (work / 'openie/complete.json').is_file():
+        raise SystemExit('Run python3 RouteRAG/extract.py first.')
+    for name in NAMES:
+        if not (work / name / 'openie_cache.json').is_file():
+            raise FileNotFoundError(f'Missing OpenIE cache for {name}')
 
 def target(text, options):
     return ('Classify the following target.\n' + text + '\nCandidate categories: '
@@ -22,12 +21,13 @@ def target(text, options):
 
 
 def evaluate(open_graph, predict):
-    work = BASE / 'routerag'
-    if not (work / 'openie/complete.json').is_file():
-        raise SystemExit('Run python3 RouteRAG/extract.py first.')
-    for name in NAMES:
-        if not (work / name / 'openie_cache.json').is_file():
-            raise FileNotFoundError(f'Missing OpenIE cache for {name}')
+    check_run()
+    work = WORK
+    if REUSE:
+        for name in NAMES:
+            verify_index(name, splits(name)[2])
+    else:
+        check_extraction(work)
 
     import adapters
     from model import Model
@@ -48,7 +48,7 @@ def evaluate(open_graph, predict):
                 for line in stream:
                     row = json.loads(line)
                     docs.append(f"Node {row['id']}\n{row['contents']}")
-            graph = open_graph(work / name, llm, encoder, docs)
+            graph = open_graph(INDEX / name, llm, encoder, docs)
             cache[name] = (graph, docs, classes(name))
         return cache[name]
 
@@ -58,6 +58,9 @@ def evaluate(open_graph, predict):
     for name in NAMES:
         train_ids, test, _ = splits(name)
         graph, docs, options = dataset(name)
+        # Training rewards depend on measured retrieval time. Only optimize
+        # reset-vector assembly after the last optimizer update.
+        graph.fast_eval = True
         for part, ids in [('train_smoke', train_ids[:1]), ('test', test)]:
             done = store.ids(name, part)
             for j, node in enumerate(ids):

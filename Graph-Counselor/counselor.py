@@ -1,4 +1,3 @@
-from pathlib import Path
 import re
 import json
 import torch
@@ -7,8 +6,7 @@ from counselor_actions import get_action_list
 from transformers import AutoModel,AutoTokenizer
 from common import score_dataset,finish_scores,BASE,G,S,QUAD,NAMES,Store,classes,read,records,space,splits,write
 
-SCHEMA='Every node has a numeric ID, a text feature, and connected neighbors. Feature accepts text and Neighbor or Degree accepts connected. The label is to be inferred.'
-ASSETS=read(Path(__file__).resolve().parent/'prompts.json')
+from agent import solve
 
 class Tools:
     def __init__(self):
@@ -31,6 +29,7 @@ class Tools:
         v=torch.nn.functional.normalize((self.enc(**x).last_hidden_state*mask).sum(1)/mask.sum(1),dim=1).numpy()
         return str(int(self.index.search(v,1)[1][0,0] if G==QUAD else (self.vec @ v[0]).argmax()))
     def execute(self,action):
+        self.read_ids=[]
         outputs=[]
         mid=[]
         for op in get_action_list(action):
@@ -59,51 +58,13 @@ class Tools:
         if nested:node=self.retrieve(clean(nested[1]))
         if node not in self.graph:return 'Unknown node ID.',None
         record=self.graph[node]
-        if op=='feature' and attr=='text':return record['features']['text'],None
+        if op=='feature' and attr=='text':
+            self.read_ids.append(node)
+            return record['features']['text'],None
         if op in ('degree','neighbor') and attr=='connected':
             links=record['neighbors']['connected']
             return (str(len(links)) if op=='degree' else str(links)),None
         return 'Unknown attribute or edge type.',None
-
-def solve(model,tools,name,node,options):
-    ref='amazon' if name.startswith('amazon') or name=='ogbn-products' else 'dblp'
-    question=f'Which category best describes node {node}? Choose exactly one of {json.dumps(options)}. Use Finish[category name].'
-    trace=[]
-    def role(label,template,example,scratch,reflection='',one_line=False):
-        prompt=ASSETS[template].format(examples=ASSETS[example][ref],graph_definition=SCHEMA,
-                              question=question,scratchpad=scratch,reflections=reflection)
-        res=model.generate([{'role':'system','content':'You are a helpful AI bot.'},{'role':'user','content':prompt}],
-                           .3 if label=='judge' else .7,one_line)
-        trace.append(dict(role=label,**res))
-        return res['raw'].strip()
-    reflection=''
-    first=None
-    for trial in range(3):
-        scratch=''
-        pred=None
-        failure='step_limit'
-        for step in range(1,11):
-            for label in ('Plan','Thought','Action'):
-                scratch+=f'\n{label} {step}: '
-                output=role(label,'REFLECT_PLAN_GraphAgent_NEW_INSTRUCTION','PLAN_EXAMPLES',scratch,reflection,True)
-                line=output.splitlines()[0] if output else ''
-                line=re.sub(rf'^{label}(?:\s+\d+)?\s*:\s*','',line,flags=re.I)
-                scratch+=line
-            obs,ans=tools.execute(line)
-            trace.append(dict(trial=trial+1,step=step,action=line,observation=obs))
-            scratch+='\nObservation '+str(step)+': '+obs
-            if ans is not None:
-                pred=next((c for c in options if c.casefold()==ans.casefold()),None)
-                failure=None if pred is not None else 'invalid_category'
-                break
-        if trial==0:first=pred
-        if pred is not None:
-            judgment=role('judge','EVAL_COMPOUND_PLAN_Agent_INSTRUCTION','PLAN_SHORT_EVAL_EXAMPLES',scratch)
-            verdicts=re.findall(r'\[(yes|no)\]',judgment,re.I)
-            if verdicts and verdicts[-1].lower()=='yes':break
-        if trial<2:
-            reflection=role('reflection','COUMPOUND_REFLECT_Agent_INSTRUCTION','PLAN_SHORT_REFLECT_EXAMPLES',scratch)
-    return dict(pred=pred,first=first,trace=trace,failure=failure,interactions=sum('observation' in x for x in trace),total_tokens=sum(x.get('output_tokens',0) for x in trace))
 
 def run(model,work):
     tools=Tools()
