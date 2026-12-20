@@ -1,6 +1,8 @@
 """Shared Search-R1 action protocol for training and evaluation."""
 import re
 
+PROTOCOL = "two-search-final-off"
+
 ACTION = re.compile(r'<(search|answer)>(.*?)</\1>', re.DOTALL)
 INVALID_OBS = ('\nMy previous action is invalid. If I want to search, I should put the query '
                'between <search> and </search>. If I want to give the final answer, I should '
@@ -17,7 +19,7 @@ def rollouts(post, url, tok, rows, retrievers, n, max_turns, max_new,
     prompts, prompt_ids = [], []
     for row in rows:
         p = tok.apply_chat_template(list(row['prompt']), tokenize=False,
-                                   add_generation_prompt=True, enable_thinking=True)
+                                   add_generation_prompt=True, enable_thinking=False)
         ids = tok(p, add_special_tokens=False).input_ids
         if len(ids) > max_prompt:
             h = max_prompt // 2
@@ -26,7 +28,7 @@ def rollouts(post, url, tok, rows, retrievers, n, max_turns, max_new,
         prompts.append(tok.decode(ids, skip_special_tokens=False))
     states = [dict(ctx_ids=list(prompt_ids[i]), turns=[], done=False, prediction=None,
                    searches=[], invalid_actions=0) for i in range(len(rows)) for _ in range(n)]
-    for turn in range(max_turns):
+    for turn in range(max_turns + 1):
         active = [k for k,s in enumerate(states) if not s['done']]
         if not active:
             break
@@ -37,16 +39,16 @@ def rollouts(post, url, tok, rows, retrievers, n, max_turns, max_new,
             model='cur', prompt=[states[k]['ctx_ids'] for k in active], n=1,
             temperature=temperature, max_tokens=max_new,
             stop=['</search>', '</answer>'], include_stop_str_in_output=True,
-            return_token_ids=True, logprobs=0))
+            return_token_ids=True))
         choices = sorted(result['choices'], key=lambda c:c['index'])
         assert len(choices) == len(active)
         for k,c in zip(active, choices):
             s = states[k]
-            ids = c['token_ids']; lp = c['logprobs']['token_logprobs']
-            if len(ids) != len(lp) or any(v is None for v in lp):
-                raise ValueError('Generated token IDs and old logprobs must match exactly')
+            ids = c['token_ids']
+            if not ids:
+                raise ValueError('No generated tokens')
             text = c['text']; action, content = parse_action(text)
-            s['turns'].append(dict(text=text, ids=ids, lp=lp,
+            s['turns'].append(dict(text=text, ids=ids,
                 prefix_ids=list(s['ctx_ids']), action=action,
                 finish_reason=c.get('finish_reason'), loss_tokens=len(ids)))
             s['ctx_ids'].extend(ids)
@@ -55,7 +57,7 @@ def rollouts(post, url, tok, rows, retrievers, n, max_turns, max_new,
                 continue
             if action is None:
                 s['invalid_actions'] += 1
-            if turn + 1 == max_turns:
+            if turn == max_turns:
                 s['done'] = True
                 continue
             if action == 'search':
@@ -65,7 +67,10 @@ def rollouts(post, url, tok, rows, retrievers, n, max_turns, max_new,
             else:
                 obs = INVALID_OBS
             # Observations enter only the next prefix, never a generated target span.
-            s['ctx_ids'].extend(tok(obs, add_special_tokens=False).input_ids)
+            obs_ids = tok(obs, add_special_tokens=False).input_ids
+            s['turns'][-1].update(observation_tokens=min(len(obs_ids), 500),
+                                  observation_truncated=len(obs_ids) > 500)
+            s['ctx_ids'].extend(obs_ids[:500])
     return prompts, states
 
 

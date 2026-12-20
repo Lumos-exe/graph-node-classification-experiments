@@ -27,9 +27,9 @@ python3 data/check.py --files
 case "$task" in
   graph-cot)
     for ((i=0;i<5000;i+=250)); do
-        python3 Graph-CoT/evaluate.py --offset "$i" --limit 250 --out runs/graph_cot
+        python3 Graph-CoT/evaluate.py --offset "$i" --limit 250 --out runs/graph_cot_steps
     done
-    python3 Graph-CoT/score.py runs/graph_cot ;;
+    python3 Graph-CoT/score.py runs/graph_cot_steps ;;
   search-o1)
     export OPENBLAS_NUM_THREADS=3 MKL_NUM_THREADS=3 OMP_NUM_THREADS=3
     mkdir -p runs/search_o1
@@ -48,7 +48,7 @@ case "$task" in
     python3 data/check.py --files --prompts ;;
   trn-train|search-r1-train)
     [[ "$gpu" != "$rollout" ]] || { echo 'Choose distinct GPU and ROLLOUT_GPU' >&2; exit 2; }
-    [[ "$task" == trn-train ]] && method=trn || method=search_r1
+    [[ "$task" == trn-train ]] && method=trn || method=search_r1_off
     [[ ! -e runs/$method/config.json ]] || { echo 'Existing training run. Use a clean run directory.' >&2; exit 2; }
     args=(--out "$PWD/runs/$method" --gpu-train "$gpu" --gpu-rollout "$rollout" --seed 43 --max-new 2048 --port "${PORT:-18438}")
     if [[ "$method" == trn ]]; then
@@ -62,7 +62,7 @@ case "$task" in
     if [[ ! -e runs/trn/eval_final_inputs/manifest.json ]]; then python3 TRN-R1-Zero/prepare_eval.py; fi
     python3 -u TRN-R1-Zero/evaluate.py ;;
   search-r1-eval)
-    python3 -u Search-R1/evaluate.py --adapter runs/search_r1/ckpt/final --out runs/search_r1/eval_final \
+    python3 -u Search-R1/evaluate.py --adapter runs/search_r1_off/ckpt/final --out runs/search_r1_off/eval_final \
         --gpu "$gpu" --port "${PORT:-18439}" --max-new 2048 ;;
   counselor-pilot) python3 -u Graph-Counselor/pilot.py ;;
   routerag-sample) python3 -u RouteRAG/sample.py ;;

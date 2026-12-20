@@ -15,7 +15,9 @@
 | [HippoRAG2](HippoRAG2/README.md) | 57.14 | 55.16 | 65.76 | 20.44 | 88.94 | 57.488 |
 | [TRN-R1-Zero](TRN-R1-Zero/README.md) | **68.16** | **61.56** | **69.14** | 24.78 | 84.28 | **61.584** |
 
-直接分类基线仅使用目标节点文本和候选类别，关闭原生思考，最多生成 32 个 token。Search-R1 使用最终训练权重并开启原生思考。Graph-CoT、Search-o1、HippoRAG2 和 TRN-R1-Zero 均关闭原生思考。TRN-R1-Zero 使用双向图训练得到的最终权重，25,000 个测试节点中有 15,396 个分类正确。
+直接分类基线仅使用目标节点文本和候选类别，关闭原生思考，最多生成 32 个 token。Graph-CoT、Search-o1、HippoRAG2 和 TRN-R1-Zero 均关闭原生思考。TRN-R1-Zero 使用双向图训练得到的最终权重，25,000 个测试节点中有 15,396 个分类正确。
+
+表中 Graph-CoT 的成绩来自每步合并生成推理和动作、上限 160 个 token 的评测。Search-R1 的成绩来自开启原生思考、含回答在内最多生成两次的训练和评测。下文列出的分步 Graph-CoT 和关闭原生思考的 Search-R1 尚无对应成绩。
 
 ## 方法与实验设置
 
@@ -23,8 +25,8 @@
 
 | 方法 | 本次任务适配 | 训练标签的用途 | 主要设置 | 原生思考 | 生成上限 |
 |---|---|---|---|---|---:|
-| [Graph-CoT](Graph-CoT/README.md) | 用图工具查询目标节点，将推理和动作合并生成 | 每个图取 1 个节点作示例 | 最多 10 步，文本检索取 1 个节点 | 关 | 160 |
-| [Search-R1](Search-R1/README.md) | 在当前图的节点文本库中搜索，按类别匹配计算奖励 | GRPO 训练 | 每题 5 条轨迹，最多 2 轮，检索取 3 篇 | 开 | 2,048 |
+| [Graph-CoT](Graph-CoT/README.md) | 用图工具查询目标节点，分别生成推理和动作 | 每个图取 1 个节点作示例 | 最多 10 步，文本检索取 1 个节点 | 关 | 2,048 |
+| [Search-R1](Search-R1/README.md) | 在当前图的节点文本库中搜索，按类别匹配计算奖励 | GRPO 训练 | 每题 5 条轨迹，最多 2 轮交互后可再回答一次，每次检索取 3 篇 | 关 | 2,048 |
 | [Search-o1](Search-o1/README.md) | 用节点语料替代网页，将检索结果提炼后写回推理过程 | 无需标签训练 | 最多 10 轮、5 次搜索，每次取 10 篇 | 关 | 2,048 |
 | [TRN-R1-Zero](TRN-R1-Zero/README.md) | 混合五个图的训练节点，输入目标和一跳邻居文本 | GRPO 训练，按邻居增益加权 | 每节点 1 份训练提示，最多 3 个邻居，每题 8 条轨迹 | 关 | 2,048 |
 | [Graph Counselor](Graph-Counselor/README.md) | 用同一个模型承担规划、执行、评判与反思 | 无需标签训练 | 每次尝试最多 10 步，最多反思 2 次 | 关 | 2,048 |
@@ -88,7 +90,7 @@ GPU=0 ./run.sh graph-cot
 GPU=0 ./run.sh graph-counselor
 ```
 
-Graph-CoT 按每个数据集 250 个节点分块评测。可用 `python3 Graph-CoT/score.py runs/graph_cot` 重新汇总预测。
+Graph-CoT 按每个数据集 250 个节点分块评测。可用 `python3 Graph-CoT/score.py runs/graph_cot_steps` 重新汇总预测。
 
 ### Search-R1
 
@@ -128,8 +130,8 @@ GPU=0 ./run.sh routerag
 
 | 方法 | 结果路径 |
 |---|---|
-| Graph-CoT | `runs/graph_cot/pred_*.jsonl`，汇总准确率输出到终端 |
-| Search-R1 | `runs/search_r1/eval_final/accuracy.json` |
+| Graph-CoT | `runs/graph_cot_steps/pred_*.jsonl`，汇总准确率输出到终端 |
+| Search-R1 | `runs/search_r1_off/eval_final/accuracy.json` |
 | Search-o1 | `runs/search_o1/accuracy.json` |
 | TRN-R1-Zero | `runs/trn-final/result.json` |
 | Graph Counselor | `runs/graph-counselor/result.json` |
@@ -139,7 +141,7 @@ GPU=0 ./run.sh routerag
 ## 方法间的重叠
 
 - [data/](data/) 统一生成原始节点编号、划分、文本语料和 E5 向量。Graph-CoT 和 Graph Counselor 读取相同的节点图。Search-R1、Search-o1、Graph-CoT 和 Graph Counselor 使用同一批文档向量，分别通过 FAISS 或 NumPy 检索。
-- Search-R1 与 TRN-R1-Zero 各自包含 `grpo_utils.py`，使用相同的分块算法计算生成序列的对数概率。两者的提示、奖励和训练权重各自独立。
+- Search-R1 与 TRN-R1-Zero 各自包含 `grpo_utils.py`，分块计算生成序列的对数概率。两者的提示、奖励和训练权重各自独立。
 - TRN-R1-Zero、Graph Counselor、HippoRAG2 与 RouteRAG 各自包含模型加载、预测存储和计分代码，以便独立运行。
 - HippoRAG2 与 RouteRAG 从全图节点文本中抽取实体和关系，使用相同的 OpenIE 提示词和参数，批量上限为 96。对照实验复用了同一份抽取结果，两种方法分别建立索引。仓库提供独立入口，各自在 `runs/hipporag2/` 和 `runs/routerag/` 生成并保存抽取结果、索引和预测。
 

@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 from transformers import AutoTokenizer, AutoModel
 from train import W, Retriever, post, wait_health, compute_score_em
-from protocol import rollouts, statistics
+from protocol import PROTOCOL, rollouts, statistics
 
 
 def main():
@@ -22,8 +22,14 @@ def main():
     adapter=Path(args.adapter).resolve()
     digest=hashlib.sha256((adapter/'adapter_model.safetensors').read_bytes()).hexdigest()
     cfg=dict(adapter=str(adapter),adapter_sha256=digest,max_new=args.max_new,
-             max_turns=2,topk=3,thinking=True,max_prompt=2048,max_context=16384)
+             max_turns=2,topk=3,thinking=False,protocol=PROTOCOL,max_prompt=2048,max_context=16384)
+    expected=dict(protocol=PROTOCOL, batch=119, total=119, sha256=digest,
+                  max_new=args.max_new, max_prompt=2048, max_context=16384)
+    if json.loads((adapter/'protocol.json').read_text()) != expected:
+        raise ValueError('Expected matching final Search-R1 weights and generation settings')
     cfgpath=out/'eval_config.json'
+    if not cfgpath.exists() and any(out.glob('pred_*.jsonl')):
+        raise ValueError('Unidentified predictions already exist')
     if cfgpath.exists() and json.loads(cfgpath.read_text()) != cfg:
         raise RuntimeError('Refusing to mix predictions from different evaluation configurations')
     cfgpath.write_text(json.dumps(cfg,indent=2))

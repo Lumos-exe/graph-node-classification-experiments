@@ -8,8 +8,8 @@ from peft import LoraConfig, get_peft_model
 
 W = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from protocol import rollouts, statistics
-from grpo_utils import completion_logprobs  # noqa: E402
+from protocol import PROTOCOL, rollouts, statistics
+from grpo_utils import advantages, completion_stats, denominators, schedule, token_loss
 from reward import compute_score_em  # noqa: E402
 
 LM_ONLY = (r".*language_model\.(?!.*lm_head).*\.(q_proj|k_proj|v_proj|o_proj|gate_proj|up_proj|"
@@ -58,7 +58,7 @@ class Retriever:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data", default=W + "/datasets/search_r1/train/all.parquet")
-    ap.add_argument("--out", default=W + "/runs/search_r1")
+    ap.add_argument("--out", default=W + "/runs/search_r1_off")
     ap.add_argument("--gpu-train", default="1")
     ap.add_argument("--gpu-rollout", default="2")
     ap.add_argument("--port", type=int, default=18220)
@@ -82,6 +82,26 @@ def main():
     args = ap.parse_args()
     if os.environ.get("CUDA_VISIBLE_DEVICES") != args.gpu_train:
         raise RuntimeError("Set CUDA_VISIBLE_DEVICES to the physical training GPU before launch")
+    if (args.max_turns, args.topk, args.temp) != (2, 3, 1.0):
+        raise ValueError('Expected two search rounds, top-3 and unit temperature')
+    args.protocol = PROTOCOL
+    args.thinking = False
+    config = os.path.join(args.out, 'config.json')
+    if args.resume:
+        if os.path.realpath(os.path.dirname(args.resume.rstrip('/'))) != os.path.realpath(os.path.join(args.out, 'ckpt')):
+            raise ValueError('Resume from the same training run')
+        with open(os.path.join(args.resume, 'protocol.json')) as stream:
+            manifest = json.load(stream)
+        with open(os.path.join(args.resume, 'adapter_model.safetensors'), 'rb') as weights:
+            if manifest['protocol'] != PROTOCOL or hashlib.file_digest(weights, 'sha256').hexdigest() != manifest['sha256']:
+                raise ValueError('Checkpoint adapter mismatch')
+        with open(config) as stream:
+            previous = json.load(stream)
+        for key, value in vars(args).items():
+            if key not in ('resume', 'max_batches', 'gpu_train', 'gpu_rollout', 'port') and previous.get(key) != value:
+                raise ValueError(f'Incompatible resume setting: {key}')
+    elif os.path.isdir(args.out) and os.listdir(args.out):
+        raise ValueError('Select a clean training directory')
     os.makedirs(args.out, exist_ok=True)
     ckpt_dir = os.path.join(args.out, "ckpt"); os.makedirs(ckpt_dir, exist_ok=True)
     with open(os.path.join(args.out, "config.json"), "w") as f: json.dump(vars(args), f, indent=2)
@@ -127,15 +147,22 @@ def main():
     model.train()
     model.config.use_cache = False
     model.print_trainable_parameters()
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, betas=(0.9, 0.95))
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=args.lr, betas=(0.9, 0.999), weight_decay=0.01)
     perm = np.random.permutation(len(df))
     nb = math.ceil(len(df) / args.batch_prompts)
     print("sampling batches", nb, flush=True)
 
+    scheduler = schedule(opt, nb)
+    total_batches = nb
     start_batch = 0
     if args.resume:
         state = torch.load(os.path.join(args.resume, "trainer_state.pt"), map_location="cpu", weights_only=False)
+        if state.get('protocol') != PROTOCOL or state.get('total_batches') != nb:
+            raise ValueError('Incompatible checkpoint')
+        scheduler.load_state_dict(state['scheduler'])
         opt.load_state_dict(state['optimizer']); start_batch=state['batch']; perm=state['perm']
+        if scheduler.last_epoch != start_batch or manifest['batch'] != start_batch:
+            raise ValueError('Checkpoint scheduler mismatch')
         torch.set_rng_state(state['torch_rng']); np.random.set_state(state['np_rng']); random.setstate(state['py_rng'])
         if 'cuda_rng' in state: torch.cuda.set_rng_state(state['cuda_rng'])
     if args.max_batches > 0: nb = min(nb, start_batch + args.max_batches)
@@ -144,9 +171,15 @@ def main():
     def save_ckpt(b, tag):
         d = os.path.join(ckpt_dir, tag); os.makedirs(d, exist_ok=True)
         model.save_pretrained(d)
-        torch.save({"optimizer": opt.state_dict(), "batch": b, "perm": perm,
+        torch.save({"scheduler": scheduler.state_dict(), "protocol": PROTOCOL, "total_batches": total_batches,
+                    "optimizer": opt.state_dict(), "batch": b, "perm": perm,
                     "torch_rng": torch.get_rng_state(), "np_rng": np.random.get_state(),
                     "py_rng": random.getstate(), "cuda_rng": torch.cuda.get_rng_state()}, os.path.join(d, "trainer_state.pt"))
+        with open(os.path.join(d, "adapter_model.safetensors"), "rb") as weights:
+            digest = hashlib.file_digest(weights, "sha256").hexdigest()
+        with open(os.path.join(d, "protocol.json"), "w") as stream:
+            json.dump(dict(protocol=PROTOCOL, batch=b, total=total_batches, sha256=digest,
+                           max_new=args.max_new, max_prompt=args.max_prompt, max_context=args.max_context), stream)
         return d
 
     def load_lora(path, name):
@@ -170,8 +203,18 @@ def main():
         base_prompts, st = rollouts(post, f"http://127.0.0.1:{args.port}", tok, rows,
             retriever_cache, args.n, args.max_turns, args.max_new, args.max_prompt,
             args.max_context, args.temp)
+        # Freeze the sampling policy scores before the first optimizer step.
         metrics = statistics(st)
         metrics['rollout_seconds'] = time.time()-t0
+        model.eval()
+        with torch.no_grad():
+            for trajectory in st:
+                for turn in trajectory['turns']:
+                    tokens = torch.tensor([turn['prefix_ids'] + turn['ids']], device='cuda')
+                    lp, _ = completion_stats(model, tokens, len(turn['ids']))
+                    turn['lp'] = lp[0].cpu().tolist()
+        model.train()
+        metrics['lr'] = opt.param_groups[0]['lr']
         with gzip.open(os.path.join(args.out, f"rollout_{b+1:04d}.json.gz"), "wt") as f:
             json.dump({'states':st,'nodes':[{'dataset':r['data_source'],'node_id':int(r['extra_info']['index'])} for r in rows]},f)
         print("ROLLOUT_DONE", b+1, json.dumps(metrics), flush=True)
@@ -188,17 +231,17 @@ def main():
                 else:
                     rewards[i, j] = float(compute_score_em(base_prompts[i] + gen,
                                                            rows[i]["reward_model"]["ground_truth"]))
-        mu = rewards.mean(1, keepdims=True); sd = rewards.std(1, keepdims=True)
-        adv = (rewards - mu) / (sd + 1e-4); adv[sd[:, 0] == 0] = 0.0
-
+        adv = advantages(rewards)
         metrics['nonzero_adv_fraction'] = float((adv != 0).mean())
         nmini = math.ceil(len(rows) / args.mini_prompts)
         for m in range(nmini):
             opt.zero_grad(set_to_none=True)
             lo=m*args.mini_prompts; hi=min((m+1)*args.mini_prompts,len(rows))
+            weights = iter(denominators(st[lo*args.n:hi*args.n]))
             for i in range(lo,hi):
                 for j in range(args.n):
                     s = st[i * args.n + j]
+                    denom = next(weights)
                     for t in s["turns"]:
                         tid = t["ids"]
                         if not tid:
@@ -206,23 +249,19 @@ def main():
                         pid = t["prefix_ids"]
                         ids_t = torch.tensor([pid + tid], device="cuda")
                         with torch.no_grad(), model.disable_adapter():
-                            ref_lp = completion_logprobs(model, ids_t, len(tid))
-                        new_lp = completion_logprobs(model, ids_t, len(tid))
+                            ref_lp, _ = completion_stats(model, ids_t, len(tid))
+                        new_lp, entropy = completion_stats(model, ids_t, len(tid), entropy=True)
                         if len(t['lp']) != len(tid): raise ValueError('old logprob/token mismatch')
                         old_t = torch.tensor(t['lp'], device='cuda', dtype=torch.float32)
-                        ratio = torch.exp(new_lp - old_t)
-                        pg = -torch.min(ratio * adv[i, j],
-                                        torch.clamp(ratio, 1 - args.clip, 1 + args.clip) * adv[i, j]).mean()
-                        kl = ((ref_lp - new_lp).exp() - (ref_lp - new_lp) - 1).mean()
-                        # Sequence mean over ALL generated tokens, observations excluded.
-                        token_weight = len(tid) / max(1, sum(len(x['ids']) for x in s['turns']))
-                        loss = (pg + args.kl*kl)*token_weight/((hi-lo)*args.n)
+                        loss = token_loss(new_lp, old_t, ref_lp, entropy, float(adv[i,j]),
+                                          args.clip, args.kl).sum() / denom
                         if not torch.isfinite(loss): raise RuntimeError('Non-finite training loss')
                         loss.backward()
-                        del loss, pg, kl, ratio, old_t, new_lp, ref_lp, ids_t
+                        del loss, entropy, old_t, new_lp, ref_lp, ids_t
             grad_norm = torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0, error_if_nonfinite=True)
             print("UPDATE", b+1, m+1, "grad_norm", float(grad_norm), "peak_GiB", torch.cuda.max_memory_allocated()/2**30, flush=True)
             opt.step()
+        scheduler.step()
         metrics.update(batch=b+1, reward=float(rewards.mean()), seconds=time.time()-t0)
         with open(os.path.join(args.out, 'metrics.jsonl'), 'a') as f: f.write(json.dumps(metrics)+'\n')
         if True:
@@ -230,7 +269,10 @@ def main():
                   (b + 1, nb, rewards.mean(), (rewards >= 1.0).mean(), time.time() - t0), flush=True)
         if b == 0 or (b + 1) % args.save_every == 0:
             print("SAVED", save_ckpt(b + 1, "step%04d" % (b + 1)), flush=True)
-    print("SEARCH_GRPO_DONE", save_ckpt(nb, "final"), flush=True)
+    if nb == total_batches:
+        print("SEARCH_GRPO_DONE", save_ckpt(nb, "final"), flush=True)
+    else:
+        save_ckpt(nb, f"step{nb:04d}")
     cleanup()
 
 
